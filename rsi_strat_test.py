@@ -2,11 +2,11 @@ import ccxt
 import pandas as pd
 import time
 import csv
-import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 import socket
 import json
 from ta.momentum import RSIIndicator
+from ta.trend import SMAIndicator
 
 HOST = '127.0.0.1'
 PORT = 65432
@@ -17,10 +17,9 @@ interval = '1m'
 slow_period = 14
 upper_third = 60
 lower_third = 40
+oversold = 30
+overbought = 70
 
-rsi_history = []
-sma_history = []
-close_history = []
 recent_signals = {}
 
 print(f"📡 Старт збору RSI для {symbol} ({exchange_name})")
@@ -34,25 +33,6 @@ def is_recent_duplicate(direction, comment, timestamp, delta_minutes=5):
     if last_time and (timestamp - last_time).total_seconds() < delta_minutes * 60:
         return True
     return False
-
-
-def fetch_initial_data():
-    try:
-        exchange = ccxt.bybit()
-        ohlcv = exchange.fetch_ohlcv(symbol, timeframe=interval, limit=MAX_HISTORY)
-        df = pd.DataFrame(ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"])
-        df["datetime"] = pd.to_datetime(df["timestamp"], unit="ms")
-        df["rsi"] = RSIIndicator(close=df["close"], window=slow_period).rsi()
-        df.dropna(inplace=True)
-
-        close_history.extend(df["close"].tolist())
-        rsi_history.extend(df["rsi"].tolist())
-        sma = df["rsi"].rolling(window=slow_period).mean().dropna().tolist()
-        sma_history.extend(sma)
-
-        print(f"✅ Ініціалізовано історію: {len(rsi_history)} RSI, {len(sma_history)} SMA")
-    except Exception as e:
-        print("❌ fetch_initial_data помилка:", e)
 
 
 def wait_until_next_minute_with_offset(offset=15):
@@ -100,24 +80,55 @@ def send_signal(signal_data):
         print("❌ Socket send помилка:", e)
 
 
-def check_for_setup(current_rsi, current_rsi_15, timestamp_dt):
-    setup_data = [symbol.replace('/', ''), exchange_name, interval, '', '', current_rsi, sma_history[-1], timestamp_dt.strftime('%d.%m.%Y %H:%M:%S')]
+def check_for_setup(df):
+    if len(df) < slow_period + 2:
+        print("⏳ Недостатньо RSI/SMA даних для перевірки сигналу")
+        return False
 
-    prev_rsi = rsi_history[-2]
-    curr_rsi = rsi_history[-1]
-    prev_sma = sma_history[-2]
-    curr_sma = sma_history[-1]
+    # Додаємо SMA по RSI
+    rsi_series = RSIIndicator(close=df["close"], window=slow_period).rsi()
+    df["rsi"] = rsi_series
+    df["sma_rsi"] = SMAIndicator(close=rsi_series, window=slow_period).sma_indicator()
+
+    if len(df) < 3:
+        print("⚠️ Недостатньо валідних рядків після dropna()")
+        return False
+
+    prev = df.iloc[-3]
+    current = df.iloc[-2]  # остання повністю сформована свічка
+
+    prev_rsi = prev["rsi"]
+    prev_sma = prev["sma_rsi"]
+    curr_rsi = current["rsi"]
+    curr_sma = current["sma_rsi"]
+    timestamp_dt = current["datetime"]
+
+    setup_data = [
+        symbol.replace('/', ''),
+        exchange_name,
+        interval,
+        '', '',  # Direction, Comment
+        round(curr_rsi, 2),
+        round(curr_sma, 2),
+        (timedelta(hours=3) + timestamp_dt).strftime('%d.%m.%Y %H:%M:%S')
+    ]
 
     print(f"[{setup_data[7]}]  → RSI: {curr_rsi:.2f}, SMA: {curr_sma:.2f}, Prev RSI: {prev_rsi:.2f}, Prev SMA: {prev_sma:.2f}")
 
-    cross_up = prev_rsi < prev_sma and curr_rsi > curr_sma
-    cross_down = prev_rsi > prev_sma and curr_rsi < curr_sma
+    cross_up = prev_rsi > prev_sma and curr_rsi < curr_sma
+    cross_down = prev_rsi < prev_sma and curr_rsi > curr_sma
+    #print("cross_up:",cross_up, "cross_down:", cross_down)
 
-
-    if cross_up and current_rsi > upper_third:
+    if cross_up and curr_rsi > upper_third:
         setup_data[3] = 'Short'
         setup_data[4] = 'ПЕРЕТИН_ВЕРХ'
-    elif cross_down and current_rsi < lower_third:
+    elif cross_down and curr_rsi < lower_third:
+        setup_data[3] = 'Long'
+        setup_data[4] = 'ПЕРЕТИН_НИЗ'
+    elif prev_rsi < oversold and curr_rsi > prev_rsi:
+        setup_data[3] = 'Long'
+        setup_data[4] = 'ПЕРЕПРОДАНО'
+    elif prev_rsi > overbought and curr_rsi < prev_rsi:
         setup_data[3] = 'Long'
         setup_data[4] = 'ПЕРЕТИН_НИЗ'
     else:
@@ -129,13 +140,11 @@ def check_for_setup(current_rsi, current_rsi_15, timestamp_dt):
 
     write(setup_data)
     recent_signals[(setup_data[3], setup_data[4])] = timestamp_dt
-    print(f"📢 Сигнал: {setup_data[3]} — {setup_data[4]} (RSI: {current_rsi:.2f})")
+    print(f"📢 Сигнал: {setup_data[3]} — {setup_data[4]} (RSI: {curr_rsi:.2f})")
     return True
 
 
 # === Main execution ===
-fetch_initial_data()
-
 try:
     while True:
         wait_until_next_minute_with_offset(offset=15)
@@ -147,27 +156,10 @@ try:
             df = pd.DataFrame(ohlcv, columns=["timestamp", "open", "high", "low", "close", "volume"])
             df["datetime"] = pd.to_datetime(df["timestamp"], unit="ms")
             df["rsi"] = RSIIndicator(close=df["close"], window=slow_period).rsi()
-            df["sma"] = df["rsi"].rolling(window=slow_period).mean()
-
-            df.dropna(inplace=True)
-            if len(df) < 2:
-                print("⚠️ Недостатньо даних після dropna()")
-                continue
-
-            current = df.iloc[-2]  # остання закрита свічка
-            prev = df.iloc[-3]
-
-            current_rsi = current["rsi"]
-            current_sma = current["sma"]
-            prev_rsi = prev["rsi"]
-            prev_sma = prev["sma"]
-            timestamp_dt = current["datetime"]
 
             current_rsi_15 = get_current_rsi_15m()
             if current_rsi_15 is not None:
-                rsi_history.append(current_rsi)
-                sma_history.append(current_sma)
-                check_for_setup(current_rsi, current_rsi_15, timestamp_dt)
+                check_for_setup(df)
 
         except Exception as e:
             print("❌ Основний цикл помилка:", e)
